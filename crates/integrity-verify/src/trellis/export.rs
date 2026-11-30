@@ -6,9 +6,9 @@ use trellis_types::merkle::{
     root_from_inclusion_proof,
 };
 use trellis_types::{
-    ArtifactType, checkpoint_digest, domain_separated_sha256, encode_canonical_cbor_value,
-    map_lookup_array, map_lookup_bytes, map_lookup_fixed_bytes, map_lookup_optional_map,
-    map_lookup_u64, sha256_bytes,
+    ArtifactType, CASE_PINS_EXPORT_EXTENSION, checkpoint_digest, domain_separated_sha256,
+    encode_canonical_cbor_value, is_case_semantics_path, map_lookup_array, map_lookup_bytes,
+    map_lookup_fixed_bytes, map_lookup_optional_map, map_lookup_u64, sha256_bytes,
 };
 
 use super::{
@@ -46,30 +46,41 @@ pub fn verify_export_zip_with_validator(
     export_zip: &[u8],
     validator: &dyn RecordValidator,
 ) -> VerificationWithDomain {
-    let trellis = verify_export_zip_with_record_validator(export_zip, validator);
-    if !trellis.structure_verified {
-        return VerificationWithDomain {
-            trellis,
-            domain_findings: Vec::new(),
-        };
-    }
+    verify_export_zip_with_evidence(export_zip, validator, |_| ()).0
+}
 
-    let Ok(domain_export) = parse_domain_export(export_zip) else {
-        return VerificationWithDomain {
-            trellis,
-            domain_findings: Vec::new(),
+/// Verifies an export and lets a consumer read the same verified evidence used
+/// for domain validation. The callback runs only when substrate integrity
+/// passes. Domain validation can still report failures in that evidence.
+pub fn verify_export_zip_with_evidence<T>(
+    export_zip: &[u8],
+    validator: &dyn RecordValidator,
+    read_evidence: impl FnOnce(&DomainExport<'_>) -> T,
+) -> (VerificationWithDomain, Option<T>) {
+    let trellis = verify_export_zip_with_record_validator(export_zip, validator);
+    let mut domain_findings = Vec::new();
+    let mut evidence = None;
+    if trellis.structure_verified
+        && let Ok(parsed) = parse_domain_export(export_zip)
+    {
+        let domain = DomainExport {
+            events: &parsed.events,
+            members: &parsed.members,
+            manifest_extensions: &parsed.manifest_extensions,
         };
-    };
-    let mut domain_findings = validator.validate_events(&domain_export.events);
-    domain_findings.extend(validator.validate_export(DomainExport {
-        events: &domain_export.events,
-        members: &domain_export.members,
-        manifest_extensions: &domain_export.manifest_extensions,
-    }));
-    VerificationWithDomain {
-        trellis,
-        domain_findings,
+        domain_findings = validator.validate_events(domain.events);
+        if trellis.integrity_verified {
+            evidence = Some(read_evidence(&domain));
+        }
+        domain_findings.extend(validator.validate_export(domain));
     }
+    (
+        VerificationWithDomain {
+            trellis,
+            domain_findings,
+        },
+        evidence,
+    )
 }
 
 struct OwnedDomainExport {
@@ -991,13 +1002,14 @@ pub(crate) fn verify_export_zip_with_record_validator(
     // findings (e.g. `supersession_graph_unbound`, `policy_closure_unbound`);
     // a per-extension finding does NOT suppress the generic sweep.
     // Traceability: TR-CORE-181.
-    let bound_members = build_bound_member_set(
+    let mut bound_members = build_bound_member_set(
         manifest_map,
         &parsed_bindings,
         &events,
         &payload_blobs,
         &archive,
     );
+    bound_members.extend(verify_case_semantics(manifest_map, &archive, &mut report));
     for member_path in archive.members.keys() {
         if !bound_members.contains(member_path) {
             report.event_failures.push(VerificationFailure::new(
@@ -1020,6 +1032,62 @@ pub(crate) fn verify_export_zip_with_record_validator(
     );
     // Preserve the event pass's protected-original readability result.
     report
+}
+
+fn verify_case_semantics(
+    manifest: &[(ciborium::Value, ciborium::Value)],
+    archive: &ExportArchive,
+    report: &mut VerificationReport,
+) -> BTreeSet<String> {
+    let mut bound = BTreeSet::new();
+    let Ok(Some(extensions)) = map_lookup_optional_map(manifest, "extensions") else {
+        return bound;
+    };
+    let Some(extension) =
+        trellis_types::map_lookup_optional_value(extensions, CASE_PINS_EXPORT_EXTENSION)
+    else {
+        return bound;
+    };
+    let bindings = extension
+        .as_map()
+        .and_then(|map| trellis_types::map_lookup_optional_value(map, "semantics"))
+        .and_then(ciborium::Value::as_map)
+        .filter(|map| !map.is_empty());
+    let mut fail = |kind, location: &str| {
+        report
+            .event_failures
+            .push(VerificationFailure::new(kind, location));
+    };
+    let Some(bindings) = bindings else {
+        fail(
+            VerificationFailureKind::HistoricalSemanticsInvalid,
+            CASE_PINS_EXPORT_EXTENSION,
+        );
+        return bound;
+    };
+    for (path, digest) in bindings {
+        let path = path.as_text().filter(|path| is_case_semantics_path(path));
+        let digest = digest.as_bytes().filter(|bytes| bytes.len() == 32);
+        let (Some(path), Some(digest)) = (path, digest) else {
+            fail(
+                VerificationFailureKind::HistoricalSemanticsInvalid,
+                CASE_PINS_EXPORT_EXTENSION,
+            );
+            continue;
+        };
+        bound.insert(path.to_string());
+        match archive.members.get(path) {
+            None => fail(VerificationFailureKind::HistoricalSemanticsMissing, path),
+            Some(bytes) if sha256_bytes(bytes).as_slice() != digest => {
+                fail(
+                    VerificationFailureKind::HistoricalSemanticsDigestMismatch,
+                    path,
+                );
+            }
+            Some(_) => {}
+        }
+    }
+    bound
 }
 
 /// Core §19 step 3.i admitted-member-set builder. Enumerates archive members
