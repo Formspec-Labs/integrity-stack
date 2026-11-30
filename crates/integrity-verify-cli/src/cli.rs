@@ -11,7 +11,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use integrity_bundle::{BundleEntry, read_stored_zip};
-use integrity_cbor::sha256_bytes;
+use integrity_cbor::{decode_cbor_value, map_lookup_bytes, sha256_bytes};
 use integrity_verify::trellis::Severity;
 use integrity_verify::{
     BundleEntryView, ProfileRegistry, SubstrateTier, VerificationReport, VerifyBundleInput,
@@ -299,9 +299,25 @@ fn verify_export_command(args: &VerifyExportArgs, stdout: &mut dyn Write) -> Res
     })?;
     // Select the raw registry from the same owned bytes that reach verification.
     check_registry_pin(&zip_bytes, args.trusted_registry_sha256.as_deref())?;
-    let report = trellis_verify_wos::verify_export_zip(&zip_bytes);
+    let (verified, scope) = integrity_verify::trellis::verify_export_zip_with_evidence(
+        &zip_bytes,
+        &trellis_verify_wos::WosRecordValidator,
+        |export| {
+            let signed =
+                integrity_cose::decode_cose_sign1(export.members.get("000-manifest.cbor")?).ok()?;
+            let manifest = decode_cbor_value(signed.payload()?).ok()?;
+            let scope = map_lookup_bytes(manifest.as_map()?, "scope").ok()?;
+            String::from_utf8(scope).ok()
+        },
+    );
+    let report: WosVerificationReport = verified.into();
     let text_section = render_export_text(&report, args.trusted_registry_sha256.as_deref());
-    let json_section = render_export_json(&report, args.trusted_registry_sha256.as_deref())?;
+    let json_section = render_export_json(
+        &report,
+        args.trusted_registry_sha256.as_deref(),
+        scope.flatten(),
+        &zip_bytes,
+    )?;
 
     match args.format {
         OutputFormat::Text => stdout
@@ -603,8 +619,25 @@ fn render_export_text(report: &WosVerificationReport, registry_pin: Option<&str>
 fn render_export_json(
     report: &WosVerificationReport,
     registry_pin: Option<&str>,
+    ledger_scope: Option<String>,
+    archive_bytes: &[u8],
 ) -> Result<String, String> {
     let mut root = serde_json::Map::new();
+    let archive_digest: String = sha256_bytes(archive_bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    root.insert(
+        "archive_sha256".into(),
+        serde_json::json!(format!("sha256:{archive_digest}")),
+    );
+    let verified = report.trellis.structure_verified
+        && report.trellis.integrity_verified
+        && export_failure_count(report) == 0;
+    root.insert(
+        "ledger_scope".into(),
+        serde_json::json!(ledger_scope.filter(|_| verified)),
+    );
     root.insert(
         "signing_key_registry_pin".into(),
         serde_json::json!({
@@ -633,14 +666,7 @@ fn render_export_json(
         "wos_failures".into(),
         serde_json::Value::Number(serde_json::Number::from(wos_failure_count(report))),
     );
-    root.insert(
-        "verified".into(),
-        serde_json::Value::Bool(
-            report.trellis.structure_verified
-                && report.trellis.integrity_verified
-                && export_failure_count(report) == 0,
-        ),
-    );
+    root.insert("verified".into(), serde_json::Value::Bool(verified));
     let wos_findings: Vec<serde_json::Value> = report
         .wos_findings
         .iter()
@@ -906,6 +932,7 @@ mod tests {
         assert!(result.is_err());
         let report: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
         assert_eq!(report["verified"], false);
+        assert!(report["ledger_scope"].is_null());
         assert_eq!(report["signing_key_registry_pin"]["status"], "matched");
     }
 
@@ -944,6 +971,7 @@ mod tests {
         assert!(result.is_err());
         let report: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
         assert_eq!(report["verified"], false);
+        assert!(report["ledger_scope"].is_null());
         assert_eq!(report["signing_key_registry_pin"]["status"], "matched");
         assert_eq!(report["integrity_verified"], false);
     }
